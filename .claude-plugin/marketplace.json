@@ -1,0 +1,20 @@
+{
+  "name": "jellyfish-skills",
+  "owner": {
+    "name": "Jellyfish"
+  },
+  "metadata": {
+    "description": "Agent skills from Jellyfish Research."
+  },
+  "plugins": [
+    {
+      "name": "agent-attention",
+      "description": "How many coding agents can you actually watch? A report from your local Claude Code logs.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/agent-attention"
+      ]
+    }
+  ]
+}
