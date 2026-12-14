@@ -81,7 +81,7 @@ class Attention(unittest.TestCase):
         e.prompt(at(14, 30))
         e.stop(at(14, 40))
 
-        self.r = attention.analyse(root, days=30, today=DAY + timedelta(days=1))
+        self.r = attention.analyse(root, days=30, today=DAY + timedelta(days=1), scheduled_ids=set())
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -102,6 +102,78 @@ class Attention(unittest.TestCase):
 
     def test_report_keeps_no_text(self):
         page = attention.render(self.r)
+        self.assertNotIn("SECRET", page)
+        self.assertNotIn('id="v-all"', page)                    # no scheduled tasks, so no toggle
+        self.assertEqual(self.r["scheduled_sessions"], 0)
+        self.assertIsNone(self.r["with_scheduled"])
+
+
+class Scheduled(unittest.TestCase):
+    """Scheduled tasks are left out of the main numbers, however the logs mark them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.tmp.name
+
+        a = Session(root, "a")                                  # the one session a person is working in
+        a.prompt(at(10, 0))
+        a.stop(at(10, 30))
+
+        f = Session(root, "f")                                  # the run's prompt carries the task's id
+        f.add(at(10, 5), type="user", scheduledTaskId="t1", origin={"kind": "human"}, message={"content": "SECRET TASK"})
+        f.stop(at(10, 20))
+        f.prompt(at(11, 0))                                     # a reply typed into the run still belongs to it
+        f.stop(at(11, 5))
+
+        g = Session(root, "g")                                  # only the desktop app's record says it's scheduled
+        g.prompt(at(10, 6))
+        g.stop(at(10, 20))
+
+        h = Session(root, "h")                                  # the run's prompt is wrapped in the task's tag
+        h.add(at(10, 7), type="user", origin={"kind": "human"}, promptSource="sdk",
+              message={"content": [{"type": "text", "text": '<scheduled-task name="SECRET">SECRET</scheduled-task>'}]})
+        h.stop(at(10, 20))
+
+        k = Session(root, "k")                                  # older runs: a hidden note, then the task's prompt
+        k.add(at(10, 8), type="user", isMeta=True,
+              message={"content": "This is an automated run of a scheduled task. The user is not present. SECRET"})
+        k.add(at(10, 8), type="user", message={"content": "SECRET TASK"})
+        k.stop(at(10, 20))
+
+        i = Session(root, "i")                                  # a person's session that a schedule also wakes
+        i.prompt(at(14, 0))
+        i.stop(at(14, 5))
+        i.add(at(14, 30), type="user", origin={"kind": "task-notification", "subkind": "scheduled-trigger"},
+              message={"content": "SECRET"})
+        i.tool(at(14, 31))
+        i.stop(at(14, 40))
+
+        m = Session(root, "m")                                  # overlaps only the scheduled part of i
+        m.prompt(at(14, 32))
+        m.stop(at(14, 38))
+
+        self.r = attention.analyse(root, days=30, today=DAY + timedelta(days=1), scheduled_ids={"g"})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_left_out(self):
+        self.assertEqual(self.r["peak_30"], 1)
+        self.assertEqual(self.r["prompts"], 3)                  # a, i and m
+        self.assertEqual(self.r["sessions"], 3)
+        self.assertEqual(self.r["scheduled_sessions"], 5)       # f, g, h, k, and i's scheduled turn
+
+    def test_added_back(self):
+        everything = self.r["with_scheduled"]
+        self.assertEqual(everything["peak_30"], 5)              # a, f, g, h and k at 10:08
+        self.assertEqual(everything["day_counts"], {"1": 0, "2": 0, "3": 0, "4+": 1})
+        self.assertEqual(everything["sessions"], 7)
+
+    def test_report_has_both_views(self):
+        page = attention.render(self.r)
+        self.assertIn('id="v-all"', page)
+        self.assertIn("1 session working at once.", page)
+        self.assertIn("5 sessions working at once counting scheduled tasks.", page)
         self.assertNotIn("SECRET", page)
 
 

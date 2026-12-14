@@ -7,7 +7,8 @@ Agent skills from [Jellyfish Research](https://jellyfishresearch.substack.com).
 How many coding agents can you actually watch? This skill reads the Claude Code logs on your machine
 and shows how many sessions you keep working at once, how long finished agents wait on you, and how
 often you let the agent approve its own edits, next to the numbers from our post *Botsitting Doesn't
-Scale*.
+Scale*. Scheduled tasks run with nobody watching, so they're left out of the numbers; a toggle in
+the report adds them back.
 
 Install it in Claude Code:
 
