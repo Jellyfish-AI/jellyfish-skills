@@ -11,8 +11,8 @@ Run the script from this skill's folder:
 python3 attention.py
 ```
 
-It reads `~/.claude/projects`, prints a short summary, writes a one-page report and opens it in the
-browser. Add `--days N` to look back further than 90 days. It needs only Python 3 and calls
+It reads `~/.claude/projects` (and, to spot scheduled tasks, the Claude desktop app's list of
+sessions), prints a short summary, writes a one-page report and opens it in the browser. Add `--days N` to look back further than 90 days. It needs only Python 3 and calls
 nothing on the network.
 
 Then walk the user through the summary:
@@ -23,6 +23,9 @@ Then walk the user through the summary:
   came from waits over an hour, since those are usually meetings, not agents stuck.
 - **Auto-approve.** Their share of prompts against the post's 4% to 34% of developers. Theirs is a
   share of prompts; the benchmark is a share of people.
+- **Scheduled tasks.** They run with nobody watching, so every number above leaves them out. If the
+  summary says some were left out, say so and give the peak counting them; the report has a toggle
+  that shows every number both ways.
 - **What to do.** The report's suggestions come from the post. Tie them to the user's own numbers;
   don't invent new benchmarks or tell them how many agents they should run.
 

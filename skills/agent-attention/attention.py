@@ -9,6 +9,11 @@ you let the agent approve its own edits. Standard library only; nothing leaves t
 
 From each log line it uses only the event type, timestamp, ids, permission mode and who sent a
 prompt. It never stores or prints message text, tool calls, file paths or project names.
+
+Scheduled tasks run with nobody watching, so the main numbers leave them out; the report has a
+toggle that adds them back. A run is spotted from its log (the scheduled-task tag Claude Code
+writes on the prompt that starts it) or from the Claude desktop app's own record of the session,
+of which it reads only the session ids and whether a scheduled task started it.
 """
 import argparse
 import base64
@@ -35,13 +40,19 @@ IDLE = 10 * 60         # a stopped agent quiet this long and then woken (say, by
 WAIT_CAP = 8 * 3600    # a longer gap before your next prompt means the session was parked, not waiting on you
 NOT_TYPED = ("[Request interrupted", "<local-command-", "Caveat:", "<task-notification>", "<bash-std",
              "<system-reminder>")  # user events Claude Code writes itself
+# What Claude Code puts on the prompt that starts a scheduled task's run, depending on the version.
+SCHEDULED_TAG = "<scheduled-task"
+SCHEDULED_TEXT = ("This is an automated run of a scheduled task", "started this run of a scheduled task by hand")
+STARTS = ("prompt", "scheduled")
+OPENING = 60  # a scheduled run's tag can land just after the prompt that opens its session
 
 
 # ---------------------------------------------------------------- reading the logs
 
 def kind(e):
-    """'prompt' if a person sent it, 'stop' if the agent ended its turn, 'agent' for any other
-    agent activity (subagents and tool results included), None for everything else."""
+    """'prompt' if a person sent it, 'scheduled' if a scheduled task sent it, 'stop' if the agent
+    ended its turn, 'agent' for any other agent activity (subagents and tool results included),
+    None for everything else."""
     msg = e.get("message") if isinstance(e.get("message"), dict) else {}
     if e.get("type") == "assistant":
         ended = msg.get("stop_reason") in ("end_turn", "stop_sequence") and not e.get("isSidechain")
@@ -52,16 +63,45 @@ def kind(e):
     parts = content if isinstance(content, list) else []
     if "toolUseResult" in e or any(isinstance(p, dict) and p.get("type") == "tool_result" for p in parts):
         return "agent"
-    if e.get("isSidechain") or e.get("isMeta") or e.get("isCompactSummary"):
+    if e.get("isSidechain"):
         return None
     origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+    text = next((p.get("text") for p in parts if isinstance(p, dict) and p.get("type") == "text"), content)
+    text = text if isinstance(text, str) else ""
+    if (e.get("scheduledTaskId") or origin.get("subkind") == "scheduled-trigger"
+            or text.lstrip().startswith(SCHEDULED_TAG) or any(s in text for s in SCHEDULED_TEXT)):
+        return "scheduled"
+    if e.get("isMeta") or e.get("isCompactSummary"):
+        return None
     sender = origin.get("kind") or e.get("turnOrigin")  # newer logs say who sent it
     if sender:
         return "prompt" if sender == "human" else None
     if e.get("promptSource") == "system":
         return None
-    text = next((p.get("text") for p in parts if isinstance(p, dict) and p.get("type") == "text"), content)
-    return None if isinstance(text, str) and text.lstrip().startswith(NOT_TYPED) else "prompt"
+    return None if text.lstrip().startswith(NOT_TYPED) else "prompt"
+
+
+def desktop_scheduled_sessions():
+    """Log session ids of the Claude desktop app's scheduled-task runs, from the app's own record
+    of each session. Reads only those records' ids and whether a scheduled task started them."""
+    homes = [os.path.expanduser("~/Library/Application Support/Claude"), os.path.expanduser("~/.config/Claude")]
+    if os.environ.get("APPDATA"):
+        homes.append(os.path.join(os.environ["APPDATA"], "Claude"))
+    ids = set()
+    for home in homes:
+        for path in glob.glob(os.path.join(home, "claude-code-sessions", "**", "local_*.json"), recursive=True):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    record = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or not record.get("scheduledTaskId"):
+                continue
+            prior = record.get("priorCliSessionIds")
+            for sid in [record.get("cliSessionId")] + (prior if isinstance(prior, list) else []):
+                if isinstance(sid, str):
+                    ids.add(sid)
+    return ids
 
 
 def parse_time(s):
@@ -93,21 +133,32 @@ def read_sessions(root, since):
     return sessions
 
 
-def split_turns(events):
+def opened_by_schedule(events):
+    """Whether a scheduled task started this session, going by its log."""
+    starts = [ts for ts, k, _, _ in events if k in STARTS]
+    return bool(starts) and any(k == "scheduled" and ts <= min(starts) + OPENING for ts, k, _, _ in events)
+
+
+def split_turns(events, scheduled_session=False):
     """A turn runs from a prompt to the agent's last event before the next prompt. If the agent
     stopped and stayed quiet longer than IDLE before something woke it, the turn ends at the
-    stop and what follows is a new turn with no prompt; the quiet stretch counts as nothing."""
-    turns, turn, last, stopped = [], None, None, False
-    for ts, k, mode, uid in sorted(events, key=lambda x: (x[0], x[1] != "prompt")):
-        if k == "prompt":
-            if turn:
+    stop and what follows is a new turn with no prompt; the quiet stretch counts as nothing.
+    A turn is scheduled if a scheduled task started it, or followed on from one that did, or if
+    it's in a session a scheduled task started."""
+    turns, turn, last, stopped, scheduled = [], None, None, False, scheduled_session
+    for ts, k, mode, uid in sorted(events, key=lambda x: (x[0], x[1] not in STARTS)):
+        if k in STARTS:
+            if turn and k == "prompt":
                 turn["next_prompt"] = ts
-            turn = {"id": uid, "start": ts, "end": None, "prompted": True, "mode": mode, "next_prompt": None}
+            scheduled = scheduled_session or k == "scheduled"
+            turn = {"id": uid, "start": ts, "end": None, "prompted": k == "prompt", "mode": mode,
+                    "next_prompt": None, "scheduled": scheduled}
             turns.append(turn)
             last, stopped = None, False
             continue
         if turn is None or (stopped and ts - last > IDLE):
-            turn = {"id": uid, "start": ts, "end": None, "prompted": False, "mode": None, "next_prompt": None}
+            turn = {"id": uid, "start": ts, "end": None, "prompted": False, "mode": None,
+                    "next_prompt": None, "scheduled": scheduled}
             turns.append(turn)
         turn["end"], last, stopped = ts, ts, k == "stop"
     return turns
@@ -154,23 +205,39 @@ def daily_peaks(intervals, lo, hi):
     return peaks
 
 
-def analyse(root, days=90, today=None):
+def analyse(root, days=90, today=None, scheduled_ids=None):
+    """The numbers without scheduled tasks. Under "with_scheduled", the same numbers with them,
+    or None if no scheduled task ran in the window. `scheduled_ids` are session ids known to be
+    scheduled runs; by default, the Claude desktop app's."""
     today = today or date.today()
     first = today - timedelta(days=days - 1)
     lo, hi = midnight(first), midnight(today + timedelta(days=1))
-    recent = midnight(today - timedelta(days=29))  # the benchmark is a one-month peak
+    if scheduled_ids is None:
+        scheduled_ids = desktop_scheduled_sessions()
 
     # A resumed or forked session copies earlier events into its own file, so the same turn can
     # appear in two sessions. Keep one copy of each, the longest (only the original has its subagents).
     turns = {}
     for session, events in read_sessions(root, lo - WAIT_CAP).items():
-        for t in split_turns(events):
+        whole = session in scheduled_ids or opened_by_schedule(events)
+        for t in split_turns(events, whole):
             t["session"], key = session, t["id"] or id(t)
             if key not in turns or (t["end"] or 0) > (turns[key]["end"] or 0):
                 turns[key] = t
 
+    in_window = [t for t in turns.values() if t["end"] and t["end"] >= lo and t["start"] < hi]
+    scheduled = {t["session"] for t in in_window if t["scheduled"]}
+    r = summarise([t for t in turns.values() if not t["scheduled"]], first, today)
+    r["scheduled_sessions"] = len(scheduled)
+    r["with_scheduled"] = summarise(list(turns.values()), first, today) if scheduled else None
+    return r
+
+
+def summarise(turns, first, today):
+    lo, hi = midnight(first), midnight(today + timedelta(days=1))
+    recent = midnight(today - timedelta(days=29))  # the benchmark is a one-month peak
     working, waits, prompts, sessions = [], [], [], set()
-    for t in turns.values():
+    for t in turns:
         if t["end"] and t["end"] >= lo and t["start"] < hi:
             sessions.add(t["session"])
         if t["prompted"] and lo <= t["start"] < hi:
@@ -300,6 +367,12 @@ svg { width:100%; height:auto; display:block; overflow:visible; }
 .lab { fill:var(--muted); font-size:12px; text-anchor:middle; }
 .axis { stroke:var(--rule); }
 a { color:var(--purple); } a:focus-visible, summary:focus-visible { outline:2px solid var(--purple); outline-offset:2px; }
+.pick { position:absolute; opacity:0; pointer-events:none; }
+#v-all:checked ~ .people, #v-people:checked ~ .all { display:none; }
+.switch { display:inline-flex; gap:2px; padding:3px; margin:0 0 14px; border:1px solid var(--rule); border-radius:999px; font-size:15px; }
+.switch label { padding:5px 14px; border-radius:999px; color:var(--muted); cursor:pointer; }
+.switch label.on { background:var(--navy); color:#fff; } .switch label:not(.on):hover { color:var(--navy); }
+.pick:focus-visible ~ .view .switch { outline:2px solid var(--purple); outline-offset:2px; }
 details { margin-top:40px; color:var(--muted); font-size:15px; } summary { cursor:pointer; }
 details ul { padding-left:20px; max-width:42em; }
 @media (max-width:760px) { main { padding:24px 20px; } .charts, .pair { grid-template-columns:1fr; gap:40px; }
@@ -307,23 +380,63 @@ details ul { padding-left:20px; max-width:42em; }
 """
 
 
+def switch(on):
+    """The two views' labels, with the one being shown marked."""
+    labels = [("v-people", "people", "Without scheduled tasks"), ("v-all", "all", "With scheduled tasks")]
+    return ('<div class="switch">' + "".join(f'<label for="{i}"{" class=on" if v == on else ""}>{t}</label>'
+                                             for i, v, t in labels) + "</div>")
+
+
 def render(r):
-    peak, days = r["peak_30"], r["active_days"]
-    day_share = [share(r["day_counts"][b], days) for b in PEAK_BENCHMARK]
-    y_max = max([v or 0 for v in day_share] + list(PEAK_BENCHMARK.values()))
-    weeks, months = r["weekly_wait_hours"], r["auto_by_month"]
-    sessions = "session" if peak == 1 else "sessions"
-    return f"""<!DOCTYPE html>
+    page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>How many agents can you actually watch?</title><style>{CSS}</style></head><body><main>
 <div class="top">{logo()}<a href="{POST_URL}">Botsitting Doesn't Scale</a></div>
 
 <h1>How many agents can you actually watch?</h1>
-<p class="meta">From the Claude Code logs on this computer, {r['first']:%B} {r['first'].day} to {r['last']:%B} {r['last'].day}, {r['last'].year}:
-{r['sessions']:,} sessions and {r['prompts']:,} prompts. This report was made on your machine and nothing was sent anywhere.</p>
+"""
+    n, everything = r["scheduled_sessions"], r["with_scheduled"]
+    if everything:
+        runs = f"the scheduled tasks in {n:,} session" + ("" if n == 1 else "s")
+        page += f"""<input type="radio" name="view" id="v-people" class="pick" checked aria-label="Without scheduled tasks">
+<input type="radio" name="view" id="v-all" class="pick" aria-label="With scheduled tasks">
+<div class="view people">{switch("people")}{body(r, f", leaving out {runs}")}</div>
+<div class="view all">{switch("all")}{body(everything, f", counting {runs}", " counting scheduled tasks")}</div>
+"""
+    else:
+        page += body(r)
+    scheduled_note = ("The toggle at the top adds them back." if everything
+                      else "There were none on this computer in this period.")
+    return page + f"""
+<details><summary>What this report can't see, and how it counts</summary>
+<ul>
+<li>It only sees this computer. Sessions on another machine, a remote box or in the cloud aren't here, so your real peak may be higher.</li>
+<li>Claude Code deletes logs after 30 days by default, so older weeks may be empty.</li>
+<li>A prompt sent by a script on this computer looks like one you typed.</li>
+<li>Scheduled tasks run with nobody watching, so the main numbers leave out every session a scheduled task started,
+and any turn a scheduled task kicked off in another session. {scheduled_note}</li>
+<li>A turn runs from your prompt to the agent's last action before your next one. Sessions working at once is the most
+turns in progress at the same moment. A gap of more than {WAIT_CAP // 3600} hours before your next prompt counts as a
+parked session, so it isn't counted as waiting.</li>
+<li>The October and April to September figures come from Claude Code telemetry across all of each developer's machines,
+so they're measured a little differently from yours.</li>
+</ul></details>
+</main></body></html>
+"""
+
+
+def body(r, which="", counting=""):
+    """One view of the report: the numbers in `r`. `which` and `counting` say what it includes."""
+    peak, days = r["peak_30"], r["active_days"]
+    day_share = [share(r["day_counts"][b], days) for b in PEAK_BENCHMARK]
+    y_max = max([v or 0 for v in day_share] + list(PEAK_BENCHMARK.values()))
+    weeks, months = r["weekly_wait_hours"], r["auto_by_month"]
+    sessions = "session" if peak == 1 else "sessions"
+    return f"""<p class="meta">From the Claude Code logs on this computer, {r['first']:%B} {r['first'].day} to {r['last']:%B} {r['last'].day}, {r['last'].year}:
+{r['sessions']:,} sessions and {r['prompts']:,} prompts{which}. This report was made on your machine and nothing was sent anywhere.</p>
 
 <section class="hero">
-<h2>At your busiest in the last 30 days, you had {peak} {sessions} working at once.</h2>
+<h2>At your busiest in the last 30 days, you had {peak} {sessions} working at once{counting}.</h2>
 <p>{where_you_fall(peak)}</p>
 <div class="charts">
  <div><h3>Claude Code developers by their peak, October 2026</h3>
@@ -363,19 +476,6 @@ failing test, means less watching while it works and less checking afterward.</l
 </ul>
 <p>The numbers and the reasoning behind them are in <a href="{POST_URL}">Botsitting Doesn't Scale</a>.</p>
 </section>
-
-<details><summary>What this report can't see, and how it counts</summary>
-<ul>
-<li>It only sees this computer. Sessions on another machine, a remote box or in the cloud aren't here, so your real peak may be higher.</li>
-<li>Claude Code deletes logs after 30 days by default, so older weeks may be empty.</li>
-<li>A prompt sent by a script on this computer looks like one you typed.</li>
-<li>A turn runs from your prompt to the agent's last action before your next one. Sessions working at once is the most
-turns in progress at the same moment. A gap of more than {WAIT_CAP // 3600} hours before your next prompt counts as a
-parked session, so it isn't counted as waiting.</li>
-<li>The October and April to September figures come from Claude Code telemetry across all of each developer's machines,
-so they're measured a little differently from yours.</li>
-</ul></details>
-</main></body></html>
 """
 
 
@@ -391,11 +491,15 @@ def main():
     r = analyse(a.logs, a.days)
     with open(a.out, "w") as f:
         f.write(render(r))
-    print(f"Most sessions working at once, last 30 days: {r['peak_30']}")
+    everything = r["with_scheduled"]
+    print(f"Most sessions working at once, last 30 days: {r['peak_30']}"
+          + (f" ({everything['peak_30']} counting scheduled tasks)" if everything else ""))
     print("Active days by peak: " + ", ".join(f"{b}: {n}" for b, n in r["day_counts"].items()))
     print(f"Agents waiting on you: {num(r['wait_hours_per_week'])} hours a week, "
           f"median {num(r['median_wait_minutes'], ' min')}")
     print(f"Prompts with edits auto-approved, last 30 days: {pct(r['auto_30'])}")
+    n = r["scheduled_sessions"]
+    print(f"Sessions with scheduled tasks left out of these numbers: {n}" + (" (the report can add them back)" if n else ""))
     print(f"Report: {a.out}")
     webbrowser.open("file://" + os.path.abspath(a.out))
 
